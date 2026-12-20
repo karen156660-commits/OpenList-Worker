@@ -3174,7 +3174,7 @@ const driverConfigs: Record<string, any> = {
       },
       {
         name: "password",
-        type: "password",
+        type: "string",
         default: "",
         required: false,
       },
