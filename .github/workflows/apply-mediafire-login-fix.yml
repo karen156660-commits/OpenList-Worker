@@ -1,0 +1,34 @@
+name: Apply mediafire login fix patch (one-time)
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-mediafire-login-fix.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply patch and clean up
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git apply --check mediafire-login-fix.patch; then
+            git apply mediafire-login-fix.patch
+          elif git apply --reverse --check mediafire-login-fix.patch; then
+            echo "Patch already applied; cleaning up only."
+          else
+            echo "Patch does not apply cleanly:"
+            git apply mediafire-login-fix.patch
+          fi
+          rm mediafire-login-fix.patch .github/workflows/apply-mediafire-login-fix.yml
+          git add -A
+          git commit -m "fix(mediafire): apply login fix patch"
+          git push origin main
