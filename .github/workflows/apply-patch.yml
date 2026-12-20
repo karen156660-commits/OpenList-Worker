@@ -1,0 +1,17 @@
+name: apply-patch
+on: push
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git apply mediafire-driver.patch
+          rm mediafire-driver.patch .github/workflows/apply-patch.yml
+          git add -A
+          git commit -m "feat: mediafire driver"
+          git push
