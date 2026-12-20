@@ -1,0 +1,35 @@
+--- a/src/backend/drivers/terabox/util.ts
++++ b/src/backend/drivers/terabox/util.ts
+@@ -527,7 +527,7 @@
+   const prand = await sha1(
+     `web-${preData.seval}-${encpwd}-${email}-${browserid}-${preData.random}`,
+   )
+-  const login = await formPost("/passport/login", {
++  const loginFields = {
+     ...baseFields,
+     prand,
+     email,
+@@ -538,7 +538,24 @@
+     lang: "en",
+     vcode: "",
+     vcode_str: "",
+-  })
++  }
++  let login = await formPost("/passport/login", loginFields)
++  for (let attempt = 0; attempt < 5; attempt++) {
++    const c = login.code ?? login.errno
++    if (c === 0) break
++    const needVerify =
++      c === 424629 || c === 460030 || login.errmsg === "need verify" || login.msg === "need verify"
++    if (!needVerify) break
++    const sv = await fetch(`${host}/simple-verify`, {
++      headers: { "User-Agent": LOGIN_UA, Cookie: cookieHeader(), Referer: `${host}/simple-verify` },
++      redirect: "manual",
++    })
++    collect(sv)
++    await sv.text().catch(() => "")
++    login = await formPost("/passport/login", loginFields)
++  }
+   if ((login.code ?? login.errno) !== 0) {
+     const code = login.code ?? login.errno
+     if (code === 424629 || code === 460030) {
