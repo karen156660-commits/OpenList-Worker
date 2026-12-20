@@ -1,0 +1,29 @@
+name: Apply mediafire patch (one-time)
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/apply-mediafire-patch.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply patch, remove patch and workflow, push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git apply --check --verbose mediafire-password-field.patch
+          git apply --verbose mediafire-password-field.patch
+          rm mediafire-password-field.patch
+          rm .github/workflows/apply-mediafire-patch.yml
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "fix(mediafire): correct password field type"
+          git push origin HEAD:main
