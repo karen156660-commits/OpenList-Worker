@@ -1,0 +1,77 @@
+diff --git a/src/backend/internal/webdav/webdav.ts b/src/backend/internal/webdav/webdav.ts
+index c664231..13b8dd1 100644
+--- a/src/backend/internal/webdav/webdav.ts
++++ b/src/backend/internal/webdav/webdav.ts
+@@ -14,6 +14,7 @@ export type { WebDavItem }
+ export function buildWebDavPropfindResponse(
+   requestPath: string,
+   items: WebDavItem[],
++  selfItem?: WebDavItem,
+ ): string {
+-  return generateWebDavXml(requestPath, items)
++  return generateWebDavXml(requestPath, items, selfItem)
+ }
+\ No newline at end of file
+diff --git a/src/backend/pkg/xml.ts b/src/backend/pkg/xml.ts
+index f881f93..7747eda 100644
+--- a/src/backend/pkg/xml.ts
++++ b/src/backend/pkg/xml.ts
+@@ -97,19 +97,28 @@ export interface WebDavItem {
+ export function generateWebDavXml(
+   requestPath: string,
+   items: WebDavItem[],
++  selfItem?: WebDavItem,
+ ): string {
+-  const selfHref = encodeXmlSensitiveChars(asCollectionHref(requestPath))
++  const selfHref = encodeXmlSensitiveChars(
++    selfItem && !selfItem.isFolder ? requestPath : asCollectionHref(requestPath),
++  )
+ 
+   let xml = `<?xml version="1.0" encoding="utf-8" ?>\n`
+   xml += `<d:multistatus xmlns:d="DAV:">\n`
+ 
+-  // 被请求的资源本身：PROPFIND 在本实现中总是列目录，故按集合输出
++  // 被请求的资源本身：檔案時按檔案輸出（Plozz 等播放器會 PROPFIND 單檔）
+   xml += `  <d:response>\n`
+   xml += `    <d:href>${selfHref}</d:href>\n`
+   xml += `    <d:propstat>\n`
+   xml += `      <d:prop>\n`
+-  xml += `        <d:resourcetype><d:collection/></d:resourcetype>\n`
+-  xml += `        <d:getlastmodified>${new Date().toUTCString()}</d:getlastmodified>\n`
++  if (selfItem && !selfItem.isFolder) {
++    xml += `        <d:resourcetype/>\n`
++    xml += `        <d:getcontentlength>${selfItem.size}</d:getcontentlength>\n`
++    xml += `        <d:getcontenttype>application/octet-stream</d:getcontenttype>\n`
++  } else {
++    xml += `        <d:resourcetype><d:collection/></d:resourcetype>\n`
++  }
++  xml += `        <d:getlastmodified>${selfItem?.modified ? new Date(selfItem.modified).toUTCString() : new Date().toUTCString()}</d:getlastmodified>\n`
+   xml += `      </d:prop>\n`
+   xml += `      <d:status>HTTP/1.1 200 OK</d:status>\n`
+   xml += `    </d:propstat>\n`
+diff --git a/src/backend/server/webdav.ts b/src/backend/server/webdav.ts
+index 1a77462..2047b22 100644
+--- a/src/backend/server/webdav.ts
++++ b/src/backend/server/webdav.ts
+@@ -344,6 +344,21 @@ webdavRouter.all("/*", async (c) => {
+           return metaForbidden(c)
+         }
+         const depth = c.req.header("Depth") || "1"
++        // PROPFIND 單一檔案（播放器解析檔案時用）：回檔案本身，不要 404
++        try {
++          const { item: selfItem } = await getItem(actualPath, ctx)
++          if (selfItem && !selfItem.is_dir) {
++            const xml = buildWebDavPropfindResponse(davRequestPath(c), [], {
++              name: selfItem.name,
++              size: selfItem.size || 0,
++              isFolder: false,
++              modified: selfItem.modified || new Date().toISOString(),
++            })
++            return c.body(xml, 207, {
++              "Content-Type": "application/xml; charset=utf-8",
++            })
++          }
++        } catch {}
+         const res = await listItems(actualPath, ctx)
+         const items = (res.content || []).map((it: any) => ({
+           name: it.name,
