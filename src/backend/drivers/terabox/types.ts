@@ -1,5 +1,7 @@
 export interface TeraboxAddition {
-  cookie: string
+  cookie?: string
+  email?: string
+  password?: string
   download_api?: "official" | "crack"
   order_by?: "name" | "time" | "size" | string
   order_direction?: "asc" | "desc" | string

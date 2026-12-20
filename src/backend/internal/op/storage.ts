@@ -926,7 +926,24 @@ async function createDriver(
     normDriver.includes("terabox")
   ) {
     const addition = parseAddition(storageConfig)
-    driver = new TeraboxDriver(addition)
+    driver = new TeraboxDriver(addition, async (cookie) => {
+      try {
+        const db = await getDb()
+        const st = (db.storages || []).find(
+          (s: any) => s.id === storageConfig?.id,
+        )
+        if (!st) return
+        const stAddition =
+          typeof st.addition === "string"
+            ? JSON.parse(st.addition || "{}")
+            : st.addition || {}
+        stAddition.cookie = cookie
+        st.addition = JSON.stringify(stAddition)
+        await saveDb(db)
+      } catch (e) {
+        console.warn("[TeraBox] failed to persist cookie:", e)
+      }
+    })
     await driver.init?.()
   } else if (
     normDriver === "mediatrack" ||

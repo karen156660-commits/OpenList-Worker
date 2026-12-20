@@ -3096,10 +3096,22 @@ const driverConfigs: Record<string, any> = {
     ],
     additional: [
       {
+        name: "email",
+        type: "string",
+        default: "",
+        required: false,
+      },
+      {
+        name: "password",
+        type: "string",
+        default: "",
+        required: false,
+      },
+      {
         name: "cookie",
         type: "text",
         default: "",
-        required: true,
+        required: false,
       },
       {
         name: "download_api",
