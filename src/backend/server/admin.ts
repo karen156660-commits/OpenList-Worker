@@ -191,6 +191,7 @@ export const normalizeDriver = (driverName: string): string => {
   if (norm.includes("seafile")) return "Seafile"
   if (norm.includes("yandex")) return "YandexDisk"
   if (norm.includes("terabox") || norm.includes("dubox")) return "Terabox"
+  if (norm.includes("mediafire")) return "MediaFire"
   if (norm.includes("mediatrack") || norm.includes("fenmiao"))
     return "MediaTrack"
   if (norm.includes("alias")) return "Alias"
@@ -528,6 +529,7 @@ adminRouter.get("/driver/names", (c) => {
       "Seafile",
       "YandexDisk",
       "Terabox",
+      "MediaFire",
       "MediaTrack",
       "Alias",
       "Dropbox",
@@ -3143,6 +3145,62 @@ const driverConfigs: Record<string, any> = {
     ],
     config: {
       name: "Terabox",
+      local_sort: true,
+      only_local: false,
+      only_proxy: false,
+      no_cache: false,
+      no_upload: false,
+      need_ms: false,
+      default_root: "/",
+    },
+  },
+  MediaFire: {
+    name: "MediaFire",
+    default_mount_path: "/mediafire",
+    common: [
+      ...BASE_FIELDS,
+      ENABLE_SIGN_FIELD,
+      DISABLE_INDEX_FIELD,
+      ...buildProxyFields("MediaFire"),
+      DISABLE_PROXY_SIGN_FIELD,
+      SEED_POLICY_FIELD,
+    ],
+    additional: [
+      {
+        name: "email",
+        type: "string",
+        default: "",
+        required: false,
+      },
+      {
+        name: "password",
+        type: "password",
+        default: "",
+        required: false,
+      },
+      {
+        name: "cookie",
+        type: "text",
+        default: "",
+        required: false,
+      },
+      {
+        name: "order_by",
+        type: "select",
+        options: "name,created,size",
+        default: "name",
+        required: false,
+      },
+      {
+        name: "order_direction",
+        type: "select",
+        options: "asc,desc",
+        default: "asc",
+        required: false,
+      },
+    ],
+    config: {
+      name: "MediaFire",
       local_sort: true,
       only_local: false,
       only_proxy: false,

@@ -138,10 +138,46 @@ export class DriverMediafire implements StorageDriver {
 
   async put(
     _virtualPath: string,
-    _physicalPath: string,
-    _content: Uint8Array,
+    physicalPath: string,
+    content: Uint8Array,
   ): Promise<void> {
-    throw new Error("[MediaFire] Direct put not supported in stateless environment")
+    const parts = physicalPath.split("/").filter(Boolean)
+    const filename = parts.pop()
+    if (!filename) throw new Error("[MediaFire] put: empty filename")
+    const parentPath = "/" + parts.join("/")
+    const parentKey = await this.ensureFolderId(parentPath)
+    await this.client.upload(parentKey, filename, content)
+  }
+
+  /** 逐级解析父文件夹 ID，不存在则逐级建立（chunk 分段目录需要） */
+  private async ensureFolderId(physicalPath: string): Promise<string> {
+    const clean = physicalPath.split("/").filter(Boolean).join("/")
+    if (!clean) return ""
+    if (this.pathCache.has(clean)) return this.pathCache.get(clean)!
+
+    const parts = clean.split("/")
+    let currentId = ""
+    for (let i = 0; i < parts.length; i++) {
+      const entries = await this.client.list(currentId)
+      let target = entries.find((e) => e.isDir && e.name === parts[i])
+      if (!target) {
+        const newKey = await this.client.mkdir(currentId, parts[i])
+        if (newKey) {
+          target = { id: newKey, name: parts[i], size: 0, isDir: true, created: "" }
+        } else {
+          // mkdir 未回 folder_key 时重新列清單找
+          const after = await this.client.list(currentId)
+          target = after.find((e) => e.isDir && e.name === parts[i])
+        }
+        if (!target) {
+          throw new Error(`[MediaFire] failed to create folder '${parts[i]}'`)
+        }
+      }
+      currentId = target.id
+      const subPath = parts.slice(0, i + 1).join("/")
+      this.pathCache.set(subPath, currentId)
+    }
+    return currentId
   }
 
   /** 通过路径逐级解析文件夹 ID（根为 ""） */
@@ -157,7 +193,7 @@ export class DriverMediafire implements StorageDriver {
       const target = entries.find((e) => e.isDir && e.name === parts[i])
       if (!target) throw new Error(`[MediaFire] Folder '${parts[i]}' not found`)
       currentId = target.id
-      const subPath = "/" + parts.slice(0, i + 1).join("/")
+      const subPath = parts.slice(0, i + 1).join("/")
       this.pathCache.set(subPath, currentId)
     }
     return currentId
