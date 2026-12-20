@@ -1,0 +1,38 @@
+name: apply-gdrive-mkdir-patch
+
+"on":
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/apply-gdrive-mkdir-patch.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  apply-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Apply patch and clean up
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          test -f gdrive-mkdir-idempotent.patch
+          git apply --check --verbose gdrive-mkdir-idempotent.patch
+          git apply --verbose gdrive-mkdir-idempotent.patch
+          rm gdrive-mkdir-idempotent.patch
+          rm .github/workflows/apply-gdrive-mkdir-patch.yml
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "fix(gdrive): make mkdir idempotent"
+          git push origin HEAD:main
