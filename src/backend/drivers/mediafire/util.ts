@@ -105,12 +105,12 @@ export class ClientMediafire {
     const form = new URLSearchParams({
       email: this.email,
       password: this.password,
-      app_id: APP_ID,
+      application_id: APP_ID,
       signature,
       token_version: "1",
       response_format: "json",
     })
-    const resp = await fetch(`${HOST_BASE}/api/user/get_session_token.php`, {
+    const resp = await fetch(`${API_BASE}/user/get_session_token.php`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
