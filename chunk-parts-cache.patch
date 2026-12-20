@@ -1,0 +1,61 @@
+diff --git a/src/backend/drivers/chunk/driver.ts b/src/backend/drivers/chunk/driver.ts
+index c9d7554..a652a54 100644
+--- a/src/backend/drivers/chunk/driver.ts
++++ b/src/backend/drivers/chunk/driver.ts
+@@ -33,6 +33,10 @@ export class ChunkDriver implements StorageDriver {
+   private chunkPrefix: string
+   private customExt: string
+   private partSize: number
++  // 分片清單快取：底層 WebDAV 列 ~數百個分片很慢，播放器每個 Range
++  // 請求都重列會逾時。driver 實例在 isolate 內快取，TTL 5 分鐘。
++  private partsCache = new Map<string, { at: number; parts: ChunkPart[] }>()
++  private static PARTS_TTL_MS = 5 * 60 * 1000
+ 
+   constructor(addition: ChunkAddition) {
+     this.addition = addition || {}
+@@ -91,6 +95,10 @@ export class ChunkDriver implements StorageDriver {
+   /** 列出分片目录，返回有序分片列表（按分片序号） */
+   private async listParts(physicalPath: string): Promise<ChunkPart[]> {
+     this.ensureReady()
++    const cached = this.partsCache.get(physicalPath)
++    if (cached && Date.now() - cached.at < ChunkDriver.PARTS_TTL_MS) {
++      return cached.parts
++    }
+     const chunkDir = this.chunkDirRemote(physicalPath)
+     const items = await this.remoteDriver!.list("", chunkDir)
+     const parts: ChunkPart[] = []
+@@ -109,7 +117,9 @@ export class ChunkDriver implements StorageDriver {
+         raw_url_headers: item.raw_url_headers,
+       }
+     }
+-    return parts.filter((p) => !!p)
++    const result = parts.filter((p) => !!p)
++    this.partsCache.set(physicalPath, { at: Date.now(), parts: result })
++    return result
+   }
+ 
+   /** 分片文件总大小（通过分片目录合并计算） */
+@@ -194,6 +204,7 @@ export class ChunkDriver implements StorageDriver {
+     newName: string,
+   ): Promise<void> {
+     this.ensureReady()
++    this.partsCache.clear()
+     const remotePath = this.joinRemote(physicalPath)
+     try {
+       await this.remoteDriver!.get("", remotePath)
+@@ -212,6 +223,7 @@ export class ChunkDriver implements StorageDriver {
+     names: string[],
+   ): Promise<void> {
+     this.ensureReady()
++    this.partsCache.clear()
+     const remotePath = this.joinRemote(physicalPath)
+     try {
+       await this.remoteDriver!.get("", remotePath)
+@@ -282,6 +294,7 @@ export class ChunkDriver implements StorageDriver {
+     content: Uint8Array,
+   ): Promise<void> {
+     this.ensureReady()
++    this.partsCache.clear()
+     const size = content.length
+     const remotePath = this.joinRemote(physicalPath)
+ 
