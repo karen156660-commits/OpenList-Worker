@@ -1,0 +1,738 @@
+diff --git a/src/backend/drivers/mediafire/driver.ts b/src/backend/drivers/mediafire/driver.ts
+index 4f63255..6ce71f4 100644
+--- a/src/backend/drivers/mediafire/driver.ts
++++ b/src/backend/drivers/mediafire/driver.ts
+@@ -138,10 +138,46 @@ export class DriverMediafire implements StorageDriver {
+ 
+   async put(
+     _virtualPath: string,
+-    _physicalPath: string,
+-    _content: Uint8Array,
++    physicalPath: string,
++    content: Uint8Array,
+   ): Promise<void> {
+-    throw new Error("[MediaFire] Direct put not supported in stateless environment")
++    const parts = physicalPath.split("/").filter(Boolean)
++    const filename = parts.pop()
++    if (!filename) throw new Error("[MediaFire] put: empty filename")
++    const parentPath = "/" + parts.join("/")
++    const parentKey = await this.ensureFolderId(parentPath)
++    await this.client.upload(parentKey, filename, content)
++  }
++
++  /** 逐级解析父文件夹 ID，不存在则逐级建立（chunk 分段目录需要） */
++  private async ensureFolderId(physicalPath: string): Promise<string> {
++    const clean = physicalPath.split("/").filter(Boolean).join("/")
++    if (!clean) return ""
++    if (this.pathCache.has(clean)) return this.pathCache.get(clean)!
++
++    const parts = clean.split("/")
++    let currentId = ""
++    for (let i = 0; i < parts.length; i++) {
++      const entries = await this.client.list(currentId)
++      let target = entries.find((e) => e.isDir && e.name === parts[i])
++      if (!target) {
++        const newKey = await this.client.mkdir(currentId, parts[i])
++        if (newKey) {
++          target = { id: newKey, name: parts[i], size: 0, isDir: true, created: "" }
++        } else {
++          // mkdir 未回 folder_key 时重新列清單找
++          const after = await this.client.list(currentId)
++          target = after.find((e) => e.isDir && e.name === parts[i])
++        }
++        if (!target) {
++          throw new Error(`[MediaFire] failed to create folder '${parts[i]}'`)
++        }
++      }
++      currentId = target.id
++      const subPath = parts.slice(0, i + 1).join("/")
++      this.pathCache.set(subPath, currentId)
++    }
++    return currentId
+   }
+ 
+   /** 通过路径逐级解析文件夹 ID（根为 ""） */
+@@ -157,7 +193,7 @@ export class DriverMediafire implements StorageDriver {
+       const target = entries.find((e) => e.isDir && e.name === parts[i])
+       if (!target) throw new Error(`[MediaFire] Folder '${parts[i]}' not found`)
+       currentId = target.id
+-      const subPath = "/" + parts.slice(0, i + 1).join("/")
++      const subPath = parts.slice(0, i + 1).join("/")
+       this.pathCache.set(subPath, currentId)
+     }
+     return currentId
+diff --git a/src/backend/drivers/mediafire/types.ts b/src/backend/drivers/mediafire/types.ts
+index b7f01cc..6c3602e 100644
+--- a/src/backend/drivers/mediafire/types.ts
++++ b/src/backend/drivers/mediafire/types.ts
+@@ -1,10 +1,14 @@
+-// mediafire (MediaFire 网盘) - session_token 认证
++// mediafire (MediaFire 网盘) - email/password 或 cookie 认证
+ // API base: https://www.mediafire.com/api/1.5
+ 
+ export interface DriverMediafireAddition {
+-  /** 登录 Cookie（必填，用于获取 session_token） */
+-  cookie: string
+-  /** 会话 token（可选，缺省从 cookie 获取） */
++  /** 登录邮箱（与 password 一起用于 user/get_session_token） */
++  email?: string
++  /** 登录密码（只存 addition/KV，不写 log） */
++  password?: string
++  /** 登录 Cookie（可选，与 email/password 二选一；用于获取 session_token） */
++  cookie?: string
++  /** 会话 token（可选，缺省登录获取） */
+   session_token?: string
+   /** 每页数量 */
+   chunk_size?: number
+@@ -25,7 +29,11 @@ export interface MediafireFile {
+ }
+ 
+ export interface MediafireApiResp<T = any> {
+-  response?: T
++  response?: T & {
++    result?: string
++    error?: number | string
++    message?: string
++  }
+ }
+ 
+ export interface MediafireContent {
+@@ -49,3 +57,30 @@ export interface MediafireFolderCreate {
+   name?: string
+   result?: string
+ }
++
++export interface MediafireSessionToken {
++  session_token?: string
++  result?: string
++}
++
++export interface MediafireUploadCheck {
++  file_exists?: string
++  hash_exists?: string
++  in_account?: string
++  in_folder?: string
++  different_hash?: string
++  storage_limit_exceeded?: string
++  result?: string
++}
++
++export interface MediafireDoUpload {
++  doupload?: {
++    result?: number | string
++    key?: string
++    status?: number | string
++    quickkey?: string
++    fileerror?: string
++    description?: string
++  }
++  result?: string
++}
+diff --git a/src/backend/drivers/mediafire/util.ts b/src/backend/drivers/mediafire/util.ts
+index d7425fe..8186e90 100644
+--- a/src/backend/drivers/mediafire/util.ts
++++ b/src/backend/drivers/mediafire/util.ts
+@@ -1,14 +1,25 @@
+ // MediaFire API 客户端
++// 认证：email+password（user/get_session_token，app_id 42511 公开应用，
++// signature = sha1(email+password+app_id)，token_version=1）或 cookie 换 token。
++// 上传：upload/check → upload/simple（multipart）→ upload/poll_upload。
++import { sha1, sha256 } from "../../pkg/crypto"
+ import {
+   DriverMediafireAddition,
+   MediafireApiResp,
+   MediafireContent,
++  MediafireDoUpload,
+   MediafireLinks,
+   MediafireFolderCreate,
++  MediafireSessionToken,
++  MediafireUploadCheck,
+ } from "./types"
+ 
+ const API_BASE = "https://www.mediafire.com/api/1.5"
+ const HOST_BASE = "https://www.mediafire.com"
++/** MediaFire 公开应用 app_id（无 api_key，签名不含 key） */
++const APP_ID = "42511"
++const POLL_INTERVAL_MS = 2000
++const POLL_MAX_ATTEMPTS = 60
+ 
+ export interface MFEntry {
+   id: string
+@@ -18,14 +29,43 @@ export interface MFEntry {
+   created: string
+ }
+ 
++/** 登录签名：sha1(email + password + app_id) */
++export async function mediafireLoginSignature(
++  email: string,
++  password: string,
++  appId: string = APP_ID,
++): Promise<string> {
++  return sha1(`${email}${password}${appId}`)
++}
++
++function isSessionError(resp: any): boolean {
++  const r = resp?.response
++  if (!r || r.result !== "Error") return false
++  const msg = String(r.message || "").toLowerCase()
++  return (
++    msg.includes("session") ||
++    msg.includes("token") ||
++    msg.includes("access denied") ||
++    msg.includes("not logged")
++  )
++}
++
+ export class ClientMediafire {
++  private email: string
++  private password: string
+   private cookie: string
+   private sessionToken: string
+   private chunkSize: number
+   private orderBy: string
+   private orderDirection: string
++  private loginPromise: Promise<void> | null = null
++
++  // 保存刷新后的 token 供上层持久化
++  addition_session_token = ""
+ 
+   constructor(addition: DriverMediafireAddition) {
++    this.email = addition.email || ""
++    this.password = addition.password || ""
+     this.cookie = addition.cookie || ""
+     this.sessionToken = addition.session_token || ""
+     this.chunkSize = addition.chunk_size || 200
+@@ -34,33 +74,62 @@ export class ClientMediafire {
+   }
+ 
+   async init(): Promise<void> {
+-    if (!this.cookie) throw new Error("[MediaFire] cookie is required")
++    if (!this.email && !this.cookie && !this.sessionToken) {
++      throw new Error("[MediaFire] email+password or cookie is required")
++    }
+     if (!this.sessionToken) {
+-      await this.getSessionToken()
++      await this.login()
+     }
+   }
+ 
+-  private async postForm<T = any>(endpoint: string, data: Record<string, string>): Promise<T> {
++  /** 重新登录（email/password 优先，其次 cookie 换 token）；并发合并 */
++  private async login(): Promise<void> {
++    if (!this.loginPromise) {
++      this.loginPromise = (async () => {
++        if (this.email && this.password) {
++          await this.loginWithPassword()
++        } else if (this.cookie) {
++          await this.getSessionTokenFromCookie()
++        } else {
++          throw new Error("[MediaFire] no credentials to (re)login")
++        }
++      })().finally(() => {
++        this.loginPromise = null
++      })
++    }
++    return this.loginPromise
++  }
++
++  private async loginWithPassword(): Promise<void> {
++    const signature = await mediafireLoginSignature(this.email, this.password)
+     const form = new URLSearchParams({
+-      session_token: this.sessionToken,
++      email: this.email,
++      password: this.password,
++      app_id: APP_ID,
++      signature,
++      token_version: "1",
+       response_format: "json",
+-      ...data,
+     })
+-    const resp = await fetch(`${API_BASE}${endpoint}`, {
++    const resp = await fetch(`${HOST_BASE}/api/user/get_session_token.php`, {
+       method: "POST",
+       headers: {
+         "Content-Type": "application/x-www-form-urlencoded",
+-        Cookie: this.cookie,
+         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+-        Origin: HOST_BASE,
+-        Referer: `${HOST_BASE}/`,
+       },
+       body: form.toString(),
+     })
+-    return (await resp.json().catch(() => ({}))) as T
++    const data = (await resp.json().catch(() => ({}))) as MediafireApiResp<MediafireSessionToken>
++    const token = data?.response?.session_token
++    if (!token) {
++      // 不带密码/签名细节，避免进 log
++      const msg = data?.response?.message || data?.response?.result || `HTTP ${resp.status}`
++      throw new Error(`[MediaFire] login failed: ${msg}`)
++    }
++    this.sessionToken = token
++    this.addition_session_token = token
+   }
+ 
+-  private async getSessionToken(): Promise<void> {
++  private async getSessionTokenFromCookie(): Promise<void> {
+     const resp = await fetch(`${HOST_BASE}/application/get_session_token.php`, {
+       method: "POST",
+       headers: {
+@@ -77,8 +146,40 @@ export class ClientMediafire {
+     this.addition_session_token = token
+   }
+ 
+-  // 保存刷新后的 token 供上层持久化
+-  addition_session_token = ""
++  private async postFormOnce<T = any>(
++    endpoint: string,
++    data: Record<string, string>,
++  ): Promise<T> {
++    const form = new URLSearchParams({
++      session_token: this.sessionToken,
++      response_format: "json",
++      ...data,
++    })
++    const headers: Record<string, string> = {
++      "Content-Type": "application/x-www-form-urlencoded",
++      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
++      Origin: HOST_BASE,
++      Referer: `${HOST_BASE}/`,
++    }
++    if (this.cookie) headers.Cookie = this.cookie
++    const resp = await fetch(`${API_BASE}${endpoint}`, {
++      method: "POST",
++      headers,
++      body: form.toString(),
++    })
++    return (await resp.json().catch(() => ({}))) as T
++  }
++
++  /** session 失效时自动重新登录一次再重试 */
++  private async postForm<T = any>(
++    endpoint: string,
++    data: Record<string, string>,
++  ): Promise<T> {
++    const first = await this.postFormOnce<T>(endpoint, data)
++    if (!isSessionError(first)) return first
++    await this.login()
++    return this.postFormOnce<T>(endpoint, data)
++  }
+ 
+   private checkResult(result?: string): void {
+     if (result && result !== "Success") {
+@@ -220,4 +321,114 @@ export class ClientMediafire {
+       this.checkResult(resp.response?.result)
+     }
+   }
++
++  /**
++   * 上传单个文件到 folderKey（"" = 根目录）。
++   * check（容量/重名预检）→ simple（multipart）→ poll_upload 到 quickkey。
++   * 同名一律 replace（chunk 分段重传需要覆盖）。
++   */
++  async upload(
++    folderKey: string,
++    filename: string,
++    content: Uint8Array,
++  ): Promise<string> {
++    const hash = await sha256(content)
++    const check = await this.postForm<MediafireApiResp<MediafireUploadCheck>>(
++      "/upload/check.php",
++      {
++        filename,
++        size: String(content.byteLength),
++        hash,
++        folder_key: folderKey,
++      },
++    )
++    this.checkResult(check.response?.result)
++    if (check.response?.storage_limit_exceeded === "yes") {
++      throw new Error("[MediaFire] storage limit exceeded")
++    }
++
++    const key = await this.uploadSimple(folderKey, filename, content, hash)
++    return this.pollUpload(key)
++  }
++
++  private async uploadSimpleOnce(
++    folderKey: string,
++    filename: string,
++    content: Uint8Array,
++    hash: string,
++  ): Promise<MediafireApiResp<MediafireDoUpload>> {
++    const params = new URLSearchParams({
++      session_token: this.sessionToken,
++      response_format: "json",
++      action_on_duplicate: "replace",
++    })
++    if (folderKey) params.set("folder_key", folderKey)
++    const form = new FormData()
++    // 复制成独立 ArrayBuffer，避免底层 buffer 偏移问题
++    const bytes = new Uint8Array(content.byteLength)
++    bytes.set(content)
++    form.append("Filedata", new Blob([bytes]), filename)
++    const headers: Record<string, string> = {
++      "x-filehash": hash,
++      "x-filesize": String(content.byteLength),
++      "x-filename": filename,
++      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
++    }
++    if (this.cookie) headers.Cookie = this.cookie
++    const resp = await fetch(`${API_BASE}/upload/simple.php?${params.toString()}`, {
++      method: "POST",
++      headers,
++      body: form,
++    })
++    return (await resp.json().catch(() => ({}))) as MediafireApiResp<MediafireDoUpload>
++  }
++
++  private async uploadSimple(
++    folderKey: string,
++    filename: string,
++    content: Uint8Array,
++    hash: string,
++  ): Promise<string> {
++    let resp = await this.uploadSimpleOnce(folderKey, filename, content, hash)
++    if (isSessionError(resp)) {
++      await this.login()
++      resp = await this.uploadSimpleOnce(folderKey, filename, content, hash)
++    }
++    this.checkResult(resp.response?.result)
++    const doupload = resp.response?.doupload
++    const code = Number(doupload?.result ?? 0)
++    if (code !== 0) {
++      throw new Error(`[MediaFire] upload/simple failed: doupload result ${code}`)
++    }
++    const key = doupload?.key
++    if (!key) throw new Error("[MediaFire] upload/simple returned no upload key")
++    return key
++  }
++
++  private async pollUpload(key: string): Promise<string> {
++    for (let attempt = 0; attempt < POLL_MAX_ATTEMPTS; attempt++) {
++      const resp = await this.postForm<MediafireApiResp<MediafireDoUpload>>(
++        "/upload/poll_upload.php",
++        { key },
++      )
++      this.checkResult(resp.response?.result)
++      const doupload = resp.response?.doupload
++      if (doupload?.fileerror) {
++        throw new Error(
++          `[MediaFire] upload failed: ${doupload.fileerror} ${doupload.description || ""}`.trim(),
++        )
++      }
++      const status = Number(doupload?.status ?? 0)
++      if (status === 99 || doupload?.quickkey) {
++        if (!doupload?.quickkey) {
++          throw new Error("[MediaFire] upload complete but no quickkey returned")
++        }
++        return doupload.quickkey
++      }
++      if (attempt < POLL_MAX_ATTEMPTS - 1) {
++        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
++      }
++    }
++    throw new Error("[MediaFire] upload/poll_upload timed out")
++  }
+ }
+diff --git a/src/backend/drivers/mediafire/util.test.ts b/src/backend/drivers/mediafire/util.test.ts
+new file mode 100644
+index 0000000..b19586a
+--- /dev/null
++++ b/src/backend/drivers/mediafire/util.test.ts
+@@ -0,0 +1,213 @@
++import assert from "node:assert/strict"
++import { createHash } from "node:crypto"
++import { afterEach, test } from "node:test"
++
++import { DriverMediafire } from "./driver"
++import { ClientMediafire, mediafireLoginSignature } from "./util"
++
++const originalFetch = globalThis.fetch
++
++afterEach(() => {
++  globalThis.fetch = originalFetch
++})
++
++interface Recorded {
++  url: string
++  method: string
++  headers: Record<string, string>
++  form?: URLSearchParams
++  multipart?: FormData
++}
++
++function json(body: unknown): Response {
++  return new Response(JSON.stringify(body), {
++    headers: { "Content-Type": "application/json" },
++  })
++}
++
++test("login signature is sha1(email+password+app_id)", async () => {
++  const expected = createHash("sha1")
++    .update("user@example.com" + "s3cret" + "42511")
++    .digest("hex")
++  assert.equal(
++    await mediafireLoginSignature("user@example.com", "s3cret"),
++    expected,
++  )
++})
++
++test("put: login, create parent folders, check, simple, poll", async () => {
++  const calls: Recorded[] = []
++  const folders = new Map<string, { folderkey: string; name: string }[]>()
++  folders.set("", [])
++  let folderSeq = 0
++
++  globalThis.fetch = (async (input: any, init: any = {}) => {
++    const url = String(input)
++    const headers: Record<string, string> = {}
++    for (const [k, v] of Object.entries(init.headers || {})) {
++      headers[k.toLowerCase()] = String(v)
++    }
++    const rec: Recorded = { url, method: init.method || "GET", headers }
++    if (typeof init.body === "string") rec.form = new URLSearchParams(init.body)
++    if (init.body instanceof FormData) rec.multipart = init.body
++    calls.push(rec)
++
++    if (url.includes("/api/user/get_session_token.php")) {
++      assert.equal(rec.form?.get("email"), "user@example.com")
++      assert.equal(rec.form?.get("app_id"), "42511")
++      assert.equal(rec.form?.get("token_version"), "1")
++      assert.equal(
++        rec.form?.get("signature"),
++        createHash("sha1")
++          .update("user@example.com" + "s3cret" + "42511")
++          .digest("hex"),
++      )
++      return json({ response: { result: "Success", session_token: "tok1" } })
++    }
++    if (url.includes("/folder/get_content.php")) {
++      const key = rec.form?.get("folder_key") || ""
++      const type = rec.form?.get("content_type")
++      return json({
++        response: {
++          result: "Success",
++          folder_content: {
++            folders: type === "folders" ? folders.get(key) || [] : [],
++            files: [],
++            more_chunks: "no",
++          },
++        },
++      })
++    }
++    if (url.includes("/folder/create.php")) {
++      const parent = rec.form?.get("parent_key") || ""
++      const name = rec.form?.get("foldername") || ""
++      const key = `folder${++folderSeq}`
++      folders.get(parent)?.push({ folderkey: key, name })
++      folders.set(key, [])
++      return json({ response: { result: "Success", folder_key: key } })
++    }
++    if (url.includes("/upload/check.php")) {
++      return json({
++        response: {
++          result: "Success",
++          file_exists: "no",
++          hash_exists: "no",
++          storage_limit_exceeded: "no",
++        },
++      })
++    }
++    if (url.includes("/upload/simple.php")) {
++      return json({
++        response: { result: "Success", doupload: { result: 0, key: "upkey1" } },
++      })
++    }
++    if (url.includes("/upload/poll_upload.php")) {
++      assert.equal(rec.form?.get("key"), "upkey1")
++      return json({
++        response: {
++          result: "Success",
++          doupload: { status: 99, quickkey: "qk123" },
++        },
++      })
++    }
++    throw new Error(`unexpected fetch: ${url}`)
++  }) as typeof fetch
++
++  const driver = new DriverMediafire({
++    email: "user@example.com",
++    password: "s3cret",
++  })
++  await driver.init()
++  const content = new TextEncoder().encode("hello mediafire")
++  await driver.put("", "/動漫/[openlist_chunk]E01.mkv/0", content)
++
++  const paths = calls.map((c) => new URL(c.url).pathname)
++  assert.deepEqual(paths, [
++    "/api/user/get_session_token.php",
++    "/api/1.5/folder/get_content.php", // list root (folders)
++    "/api/1.5/folder/get_content.php", // list root (files)
++    "/api/1.5/folder/create.php", // 動漫
++    "/api/1.5/folder/get_content.php",
++    "/api/1.5/folder/get_content.php",
++    "/api/1.5/folder/create.php", // [openlist_chunk]E01.mkv
++    "/api/1.5/upload/check.php",
++    "/api/1.5/upload/simple.php",
++    "/api/1.5/upload/poll_upload.php",
++  ])
++
++  const sha256 = createHash("sha256").update(content).digest("hex")
++  const check = calls.find((c) => c.url.includes("/upload/check.php"))!
++  assert.equal(check.form?.get("filename"), "0")
++  assert.equal(check.form?.get("size"), String(content.byteLength))
++  assert.equal(check.form?.get("hash"), sha256)
++  assert.equal(check.form?.get("folder_key"), "folder2")
++  assert.equal(check.form?.get("session_token"), "tok1")
++
++  const simple = calls.find((c) => c.url.includes("/upload/simple.php"))!
++  const simpleUrl = new URL(simple.url)
++  assert.equal(simpleUrl.searchParams.get("action_on_duplicate"), "replace")
++  assert.equal(simpleUrl.searchParams.get("folder_key"), "folder2")
++  assert.equal(simpleUrl.searchParams.get("session_token"), "tok1")
++  assert.equal(simple.headers["x-filehash"], sha256)
++  assert.equal(simple.headers["x-filesize"], String(content.byteLength))
++  const file = simple.multipart?.get("Filedata") as File
++  assert.equal(file.name, "0")
++  assert.equal(file.size, content.byteLength)
++})
++
++test("session error triggers one relogin and retry", async () => {
++  const urls: string[] = []
++  let contentCalls = 0
++  globalThis.fetch = (async (input: any) => {
++    const url = String(input)
++    urls.push(url)
++    if (url.includes("/api/user/get_session_token.php")) {
++      return json({ response: { result: "Success", session_token: "tok2" } })
++    }
++    contentCalls++
++    if (contentCalls === 1) {
++      return json({
++        response: { result: "Error", error: 105, message: "Session token expired" },
++      })
++    }
++    return json({
++      response: {
++        result: "Success",
++        folder_content: { folders: [], files: [], more_chunks: "no" },
++      },
++    })
++  }) as typeof fetch
++
++  const client = new ClientMediafire({
++    email: "user@example.com",
++    password: "s3cret",
++    session_token: "stale",
++  })
++  const entries = await client.list("")
++  assert.deepEqual(entries, [])
++  assert.equal(
++    urls.filter((u) => u.includes("get_session_token")).length,
++    1,
++  )
++})
++
++test("upload aborts when storage limit exceeded", async () => {
++  let simpleCalled = false
++  globalThis.fetch = (async (input: any) => {
++    const url = String(input)
++    if (url.includes("/upload/check.php")) {
++      return json({
++        response: { result: "Success", storage_limit_exceeded: "yes" },
++      })
++    }
++    if (url.includes("/upload/simple.php")) simpleCalled = true
++    return json({ response: { result: "Success" } })
++  }) as typeof fetch
++
++  const client = new ClientMediafire({ session_token: "tok" })
++  await assert.rejects(
++    client.upload("", "0", new Uint8Array([1, 2, 3])),
++    /storage limit exceeded/,
++  )
++  assert.equal(simpleCalled, false)
++})
+diff --git a/src/backend/server/admin.ts b/src/backend/server/admin.ts
+index 243dc72..e360a61 100644
+--- a/src/backend/server/admin.ts
++++ b/src/backend/server/admin.ts
+@@ -191,6 +191,7 @@ export const normalizeDriver = (driverName: string): string => {
+   if (norm.includes("seafile")) return "Seafile"
+   if (norm.includes("yandex")) return "YandexDisk"
+   if (norm.includes("terabox") || norm.includes("dubox")) return "Terabox"
++  if (norm.includes("mediafire")) return "MediaFire"
+   if (norm.includes("mediatrack") || norm.includes("fenmiao"))
+     return "MediaTrack"
+   if (norm.includes("alias")) return "Alias"
+@@ -528,6 +529,7 @@ adminRouter.get("/driver/names", (c) => {
+       "Seafile",
+       "YandexDisk",
+       "Terabox",
++      "MediaFire",
+       "MediaTrack",
+       "Alias",
+       "Dropbox",
+@@ -3140,6 +3154,62 @@ const driverConfigs: Record<string, any> = {
+       default_root: "/",
+     },
+   },
++  MediaFire: {
++    name: "MediaFire",
++    default_mount_path: "/mediafire",
++    common: [
++      ...BASE_FIELDS,
++      ENABLE_SIGN_FIELD,
++      DISABLE_INDEX_FIELD,
++      ...buildProxyFields("MediaFire"),
++      DISABLE_PROXY_SIGN_FIELD,
++      SEED_POLICY_FIELD,
++    ],
++    additional: [
++      {
++        name: "email",
++        type: "string",
++        default: "",
++        required: false,
++      },
++      {
++        name: "password",
++        type: "password",
++        default: "",
++        required: false,
++      },
++      {
++        name: "cookie",
++        type: "text",
++        default: "",
++        required: false,
++      },
++      {
++        name: "order_by",
++        type: "select",
++        options: "name,created,size",
++        default: "name",
++        required: false,
++      },
++      {
++        name: "order_direction",
++        type: "select",
++        options: "asc,desc",
++        default: "asc",
++        required: false,
++      },
++    ],
++    config: {
++      name: "MediaFire",
++      local_sort: true,
++      only_local: false,
++      only_proxy: false,
++      no_cache: false,
++      no_upload: false,
++      need_ms: false,
++      default_root: "/",
++    },
++  },
+   MediaTrack: {
+     name: "MediaTrack",
+     default_mount_path: "/mediatrack",
