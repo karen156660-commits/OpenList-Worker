@@ -14,6 +14,7 @@ export type { WebDavItem }
 export function buildWebDavPropfindResponse(
   requestPath: string,
   items: WebDavItem[],
+  selfItem?: WebDavItem,
 ): string {
-  return generateWebDavXml(requestPath, items)
+  return generateWebDavXml(requestPath, items, selfItem)
 }

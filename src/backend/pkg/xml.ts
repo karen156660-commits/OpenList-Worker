@@ -97,19 +97,28 @@ export interface WebDavItem {
 export function generateWebDavXml(
   requestPath: string,
   items: WebDavItem[],
+  selfItem?: WebDavItem,
 ): string {
-  const selfHref = encodeXmlSensitiveChars(asCollectionHref(requestPath))
+  const selfHref = encodeXmlSensitiveChars(
+    selfItem && !selfItem.isFolder ? requestPath : asCollectionHref(requestPath),
+  )
 
   let xml = `<?xml version="1.0" encoding="utf-8" ?>\n`
   xml += `<d:multistatus xmlns:d="DAV:">\n`
 
-  // 被请求的资源本身：PROPFIND 在本实现中总是列目录，故按集合输出
+  // 被请求的资源本身：檔案時按檔案輸出（Plozz 等播放器會 PROPFIND 單檔）
   xml += `  <d:response>\n`
   xml += `    <d:href>${selfHref}</d:href>\n`
   xml += `    <d:propstat>\n`
   xml += `      <d:prop>\n`
-  xml += `        <d:resourcetype><d:collection/></d:resourcetype>\n`
-  xml += `        <d:getlastmodified>${new Date().toUTCString()}</d:getlastmodified>\n`
+  if (selfItem && !selfItem.isFolder) {
+    xml += `        <d:resourcetype/>\n`
+    xml += `        <d:getcontentlength>${selfItem.size}</d:getcontentlength>\n`
+    xml += `        <d:getcontenttype>application/octet-stream</d:getcontenttype>\n`
+  } else {
+    xml += `        <d:resourcetype><d:collection/></d:resourcetype>\n`
+  }
+  xml += `        <d:getlastmodified>${selfItem?.modified ? new Date(selfItem.modified).toUTCString() : new Date().toUTCString()}</d:getlastmodified>\n`
   xml += `      </d:prop>\n`
   xml += `      <d:status>HTTP/1.1 200 OK</d:status>\n`
   xml += `    </d:propstat>\n`

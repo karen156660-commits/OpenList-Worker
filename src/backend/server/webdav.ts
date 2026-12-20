@@ -344,6 +344,21 @@ webdavRouter.all("/*", async (c) => {
           return metaForbidden(c)
         }
         const depth = c.req.header("Depth") || "1"
+        // PROPFIND 單一檔案（播放器解析檔案時用）：回檔案本身，不要 404
+        try {
+          const { item: selfItem } = await getItem(actualPath, ctx)
+          if (selfItem && !selfItem.is_dir) {
+            const xml = buildWebDavPropfindResponse(davRequestPath(c), [], {
+              name: selfItem.name,
+              size: selfItem.size || 0,
+              isFolder: false,
+              modified: selfItem.modified || new Date().toISOString(),
+            })
+            return c.body(xml, 207, {
+              "Content-Type": "application/xml; charset=utf-8",
+            })
+          }
+        } catch {}
         const res = await listItems(actualPath, ctx)
         const items = (res.content || []).map((it: any) => ({
           name: it.name,
