@@ -1,0 +1,168 @@
+diff --git a/src/backend/drivers/chunk/driver.ts b/src/backend/drivers/chunk/driver.ts
+index c9d7554..504b482 100644
+--- a/src/backend/drivers/chunk/driver.ts
++++ b/src/backend/drivers/chunk/driver.ts
+@@ -133,7 +133,7 @@ export class ChunkDriver implements StorageDriver {
+           result.push(null as unknown as FileItem)
+           chunkTasks.push(
+             (async () => {
+-              const virtualPath2 = joinPath(physicalPath, item.name)
++              const virtualPath2 = joinPath(physicalPath, name)
+               const size = await this.totalChunkSize(virtualPath2)
+               result[idx] = {
+                 name,
+@@ -317,7 +317,7 @@ export class ChunkDriver implements StorageDriver {
+     }
+   }
+ 
+-  /** 合并分片下载，支持 Range */
++  /** 合并分片下载，支持 Range（串流轉發，不把整個分片讀進記憶體） */
+   async createReadStream(
+     physicalPath: string,
+     range?: { start: number; end: number },
+@@ -330,67 +330,90 @@ export class ChunkDriver implements StorageDriver {
+ 
+     let skip = range?.start ?? 0
+     let remaining = range ? range.end - range.start + 1 : totalSize
++    let partIdx = 0
++    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
++    let partRemaining = 0
++    let discard = 0
+ 
+-    const stream = new ReadableStream<Uint8Array>({
+-      start: async (controller) => {
+-        for (const part of parts) {
+-          const partSize = part.size
+-          if (skip >= partSize) {
+-            skip -= partSize
+-            continue
+-          }
+-          let url = part.raw_url
+-          if (!url) {
+-            // 尝试重新获取该分片的下载链接
+-            const dir = dirname(physicalPath)
+-            const partPath = joinPath(
+-              joinPath(dir, chunkPrefix + basename(physicalPath)),
+-              part.name,
+-            )
+-            try {
+-              const item = await remoteDriver!.get("", partPath)
+-              url = item.raw_url || ""
+-            } catch {
+-              url = ""
++    const openNextPart = async (): Promise<boolean> => {
++      while (partIdx < parts.length && remaining > 0) {
++        const part = parts[partIdx++]
++        if (skip >= part.size) {
++          skip -= part.size
++          continue
++        }
++        let url = part.raw_url
++        let headers: Record<string, string> = { ...(part.raw_url_headers || {}) }
++        if (!url) {
++          const dir = dirname(physicalPath)
++          const partPath = joinPath(
++            joinPath(dir, chunkPrefix + basename(physicalPath)),
++            part.name,
++          )
++          const item = await remoteDriver!.get("", partPath)
++          url = item.raw_url || ""
++          if (item.raw_url_headers) headers = { ...headers, ...item.raw_url_headers }
++        }
++        if (!url) throw new Error(`[Chunk] failed to resolve download url for ${part.name}`)
++        const take = Math.min(part.size - skip, remaining)
++        headers["Range"] = `bytes=${skip}-${skip + take - 1}`
++        const resp = await fetch(url, { headers })
++        if (!resp.ok || !resp.body) {
++          throw new Error(`[Chunk] download part ${part.name} failed: HTTP ${resp.status}`)
++        }
++        // 上游忽略 Range 回 200 時，串流中丟棄 skip 位元組
++        discard = resp.status === 206 ? 0 : skip
++        partRemaining = take
++        skip = 0
++        reader = resp.body.getReader()
++        return true
++      }
++      return false
++    }
++
++    return new ReadableStream<Uint8Array>({
++      pull: async (controller) => {
++        try {
++          while (remaining > 0) {
++            if (!reader) {
++              if (!(await openNextPart())) break
++            }
++            const { done, value } = await reader!.read()
++            if (done) {
++              reader = null
++              if (partRemaining > 0) throw new Error("[Chunk] part stream ended early")
++              continue
++            }
++            let chunk = value
++            if (discard > 0) {
++              if (chunk.length <= discard) {
++                discard -= chunk.length
++                continue
++              }
++              chunk = chunk.subarray(discard)
++              discard = 0
++            }
++            if (chunk.length > partRemaining) chunk = chunk.subarray(0, partRemaining)
++            if (chunk.length === 0) continue
++            partRemaining -= chunk.length
++            remaining -= chunk.length
++            controller.enqueue(chunk)
++            if (partRemaining <= 0) {
++              try { await reader!.cancel() } catch {}
++              reader = null
+             }
+-          }
+-          if (!url) {
+-            controller.error(
+-              new Error(
+-                `[Chunk] failed to resolve download url for ${part.name}`,
+-              ),
+-            )
+-            return
+-          }
+-          const resp = await fetch(url, {
+-            headers: part.raw_url_headers || {},
+-          })
+-          if (!resp.ok) {
+-            controller.error(
+-              new Error(
+-                `[Chunk] download part ${part.name} failed: HTTP ${resp.status}`,
+-              ),
+-            )
+             return
+           }
+-          const buf = new Uint8Array(await resp.arrayBuffer())
+-          let slice = buf
+-          if (skip > 0) {
+-            slice = slice.subarray(skip)
+-            skip = 0
+-          }
+-          if (remaining >= 0 && slice.length > remaining) {
+-            slice = slice.subarray(0, remaining)
+-          }
+-          if (slice.length > 0) controller.enqueue(slice)
+-          if (remaining >= 0) {
+-            remaining -= slice.length
+-            if (remaining <= 0) break
+-          }
++          controller.close()
++        } catch (e) {
++          controller.error(e)
+         }
+-        controller.close()
++      },
++      cancel: async () => {
++        try { await reader?.cancel() } catch {}
++        reader = null
++        remaining = 0
+       },
+     })
+-    return stream
+   }
+ }
