@@ -9,7 +9,7 @@
      ...baseFields,
      prand,
      email,
-@@ -538,7 +538,24 @@
+@@ -538,7 +538,22 @@
      lang: "en",
      vcode: "",
      vcode_str: "",
