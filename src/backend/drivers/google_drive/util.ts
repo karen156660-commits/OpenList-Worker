@@ -248,16 +248,54 @@ export class GoogleDriveClient {
     return { Authorization: `Bearer ${this.accessToken}` }
   }
 
-  public async mkdir(parentId: string, name: string): Promise<void> {
-    await this.request(`${GDRIVE_API}/files?supportsAllDrives=true`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name,
-        parents: [parentId],
-        mimeType: GOOGLE_DRIVE_FOLDER_MIME,
-      }),
-    })
+  // Idempotent: Google Drive allows same-name folders, so an unconditional
+  // create duplicates e.g. 動漫 on every pipeline run and scatters episodes
+  // across shadow trees. If a same-name folder already exists under the
+  // parent, reuse it (first match, same one resolveFileId would pick)
+  // instead of creating another. Returns the folder id.
+  public async mkdir(
+    parentId: string,
+    name: string,
+    physicalPath?: string,
+  ): Promise<string> {
+    const decodedName = (() => {
+      try {
+        return decodeURIComponent(name)
+      } catch {
+        return name
+      }
+    })()
+    const siblings = await this.listFiles(parentId)
+    const existing = siblings.find(
+      (f) =>
+        f.mimeType === GOOGLE_DRIVE_FOLDER_MIME &&
+        (f.name === name || f.name === decodedName),
+    )
+    let folderId: string
+    if (existing) {
+      folderId = existing.id
+    } else {
+      const created = await this.request<any>(
+        `${GDRIVE_API}/files?supportsAllDrives=true`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            parents: [parentId],
+            mimeType: GOOGLE_DRIVE_FOLDER_MIME,
+          }),
+        },
+      )
+      folderId = created?.id || ""
+    }
+    // Keep pathCache consistent so later resolveFileId hits the same folder
+    // mkdir just reused/created instead of re-listing (or picking a dup).
+    if (physicalPath && folderId) {
+      const clean = physicalPath.split("/").filter(Boolean).join("/")
+      if (clean) this.pathCache.set(clean, folderId)
+    }
+    return folderId
   }
 
   public async rename(fileId: string, newName: string): Promise<void> {

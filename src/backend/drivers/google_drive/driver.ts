@@ -84,7 +84,7 @@ export class GoogleDrive implements StorageDriver {
   async mkdir(_virtualPath: string, physicalPath: string): Promise<void> {
     const { parentId, name } =
       await this.client.resolveParentAndName(physicalPath)
-    await this.client.mkdir(parentId, name)
+    await this.client.mkdir(parentId, name, physicalPath)
   }
 
   async rename(
