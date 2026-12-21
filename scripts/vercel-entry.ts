@@ -12,7 +12,10 @@ export async function onRequest(context: any) {
 }
 
 // 导出符合 Vercel 规范的 Serverless 句柄
-const handler = (req) => app.fetch(req, process.env)
+const handler = (req) => {
+  const env = { ...process.env, DB_DRIVER: process.env.DB_DRIVER || 'cfkv' }
+  return app.fetch(req, env)
+}
 
 export const GET = handler
 export const POST = handler
