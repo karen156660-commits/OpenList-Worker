@@ -33,5 +33,5 @@ export const maxDuration = 300
 
 // 导出 Cloudflare Workers 原生 Fetch 句柄
 export default {
-  fetch: app.fetch,
+  fetch: handler,
 }
