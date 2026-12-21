@@ -1,0 +1,49 @@
+diff --git a/api/[...route].ts b/api/[...route].ts
+index 54a700d..d7150b5 100644
+--- a/api/[...route].ts
++++ b/api/[...route].ts
+@@ -19,6 +19,13 @@ export const PUT = handle(app)
+ export const DELETE = handle(app)
+ export const PATCH = handle(app)
+ export const OPTIONS = handle(app)
++export const PROPFIND = handle(app)
++export const MKCOL = handle(app)
++export const MOVE = handle(app)
++export const COPY = handle(app)
++export const HEAD = handle(app)
++
++export const maxDuration = 300
+ 
+ // 导出 Cloudflare Workers 原生 Fetch 句柄
+ export default {
+diff --git a/vercel.json b/vercel.json
+index 044cc87..07d2ad8 100644
+--- a/vercel.json
++++ b/vercel.json
+@@ -1,6 +1,10 @@
+ {
+   "cleanUrls": true,
+   "rewrites": [
++    {
++      "source": "/dav/(.*)",
++      "destination": "/api/[...route]"
++    },
+     {
+       "source": "/d/(.*)",
+       "destination": "/api/[...route]"
+@@ -18,8 +22,13 @@
+       "destination": "/api/[...route]"
+     },
+     {
+-      "source": "/((?!api/|d/|sd/|p/).*)",
++      "source": "/((?!api/|dav/|d/|sd/|p/).*)",
+       "destination": "/index.html"
+     }
+-  ]
++  ],
++  "functions": {
++    "api/[...route].ts": {
++      "maxDuration": 300
++    }
++  }
+ }
