@@ -4,8 +4,9 @@
 // (ERR_MODULE_NOT_FOUND '/var/task/src/backend/index'). Bundling with
 // esbuild inlines all relative imports; only Node builtins and native
 // optional deps stay external.
+// The entry lives in scripts/ (not api/) so it does not conflict with the
+// placeholder api/[...route].js that Vercel validates before buildCommand.
 import esbuild from "esbuild"
-import fs from "fs"
 
 const emptyNodeDriverPlugin = {
   name: "empty-node-driver",
@@ -26,7 +27,7 @@ const emptyNodeDriverPlugin = {
 }
 
 await esbuild.build({
-  entryPoints: ["api/[...route].ts"],
+  entryPoints: ["scripts/vercel-entry.ts"],
   bundle: true,
   platform: "node",
   target: "node22",
@@ -37,8 +38,4 @@ await esbuild.build({
   loader: { ".html": "text", ".node": "empty" },
   plugins: [emptyNodeDriverPlugin],
 })
-
-// Remove the TS entry so Vercel uses the bundled JS function instead of
-// transpiling the TS source file-by-file.
-fs.rmSync("api/[...route].ts")
-console.log("✓ Vercel bundle -> api/[...route].js")
+console.log("\u2713 Vercel bundle -> api/[...route].js")
