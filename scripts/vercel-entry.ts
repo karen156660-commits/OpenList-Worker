@@ -1,5 +1,4 @@
 import { Hono } from "hono"
-import { handle } from "hono/vercel"
 import backendApp from "../src/backend/index"
 
 const app = new Hono()
@@ -13,17 +12,19 @@ export async function onRequest(context: any) {
 }
 
 // 导出符合 Vercel 规范的 Serverless 句柄
-export const GET = handle(app)
-export const POST = handle(app)
-export const PUT = handle(app)
-export const DELETE = handle(app)
-export const PATCH = handle(app)
-export const OPTIONS = handle(app)
-export const PROPFIND = handle(app)
-export const MKCOL = handle(app)
-export const MOVE = handle(app)
-export const COPY = handle(app)
-export const HEAD = handle(app)
+const handler = (req) => app.fetch(req, process.env)
+
+export const GET = handler
+export const POST = handler
+export const PUT = handler
+export const DELETE = handler
+export const PATCH = handler
+export const OPTIONS = handler
+export const PROPFIND = handler
+export const MKCOL = handler
+export const MOVE = handler
+export const COPY = handler
+export const HEAD = handler
 
 export const maxDuration = 300
 
