@@ -168,6 +168,21 @@ export class ChunkDriver implements StorageDriver {
 
   async get(_virtualPath: string, physicalPath: string): Promise<FileItem> {
     this.ensureReady()
+    // 已知是分片檔（partsCache 命中）時跳過底層 stat：播放器每個 Range
+    // 請求都會走到這裡，省一個 subrequest 和一次上游往返。
+    const cachedParts = this.partsCache.get(physicalPath)
+    if (cachedParts && Date.now() - cachedParts.at < ChunkDriver.PARTS_TTL_MS) {
+      const name = basename(physicalPath)
+      return {
+        name,
+        size: cachedParts.parts.reduce((sum, part) => sum + part.size, 0),
+        is_dir: false,
+        modified: cachedParts.parts[0]?.modified || new Date().toISOString(),
+        sign: this.chunkPrefix + name,
+        type: calcFileType(name, false),
+        raw_url: "",
+      }
+    }
     const remotePath = this.joinRemote(physicalPath)
     // 先尝试普通文件
     try {
@@ -348,8 +363,13 @@ export class ChunkDriver implements StorageDriver {
     const remoteDriver = this.remoteDriver
     const chunkPrefix = this.chunkPrefix
 
-    const SEGMENT_BYTES = 256 * 1024
-    const WINDOW = 48
+    // Cloudflare Workers Free 每個 invocation 只有 50 個 subrequest，
+    // 每段 fetch 都算一個。256KB 小段 = 一條播放連線最多送 ~12MB 就撞
+    // 上限整條死（播放器顯示 0KB/s、偶爾爆一下就是這個）。改成整分片
+    // 一段（5MB），50 個 subrequest 可送 ~240MB，播放器重連續播即可；
+    // WINDOW 4 對齊 Worker 同時 6 條連線的上限，不浪費配額在預取上。
+    const SEGMENT_BYTES = 8 * 1024 * 1024
+    const WINDOW = 4
 
     const rangeStart = range?.start ?? 0
     const rangeEnd = range ? Math.min(range.end, totalSize - 1) : totalSize - 1
@@ -412,52 +432,67 @@ export class ChunkDriver implements StorageDriver {
       }
       return cached
     }
-    // 上游忽略 Range 時的整分片快取：part.name → 全文
-    const fullPartCache = new Map<string, Promise<Uint8Array>>()
-
-    const fetchSegmentOnce = async (seg: Segment): Promise<Uint8Array> => {
-      const full = fullPartCache.get(seg.part.name)
-      if (full) {
-        const buf = await full
-        return buf.subarray(seg.partOffset, seg.partOffset + seg.length)
-      }
+    // 回傳串流 reader，邊收邊輸出：不要 arrayBuffer 等整段下載完才出
+    // 第一個 byte（上游慢時播放器會長時間 0KB/s）。
+    const openSegment = async (
+      seg: Segment,
+    ): Promise<ReadableStreamDefaultReader<Uint8Array>> => {
       const { url, headers } = await resolveUrl(seg.part)
-      const resp = await fetch(url, {
-        headers: {
-          ...headers,
-          Range: `bytes=${seg.partOffset}-${seg.partOffset + seg.length - 1}`,
-        },
-        signal: abort.signal,
-      })
-      if (!resp.ok || !resp.body) {
-        throw new Error(
-          `[Chunk] download part ${seg.part.name} failed: HTTP ${resp.status}`,
-        )
-      }
-      const buf = new Uint8Array(await resp.arrayBuffer())
-      if (resp.status === 206) {
-        if (buf.length < seg.length)
-          throw new Error("[Chunk] part stream ended early")
-        return buf.length > seg.length ? buf.subarray(0, seg.length) : buf
-      }
-      // 上游忽略 Range 回整段分片：快取全文，同分片後續小段直接切片
-      if (buf.length >= seg.part.size) {
-        fullPartCache.set(seg.part.name, Promise.resolve(buf))
-      }
-      if (buf.length < seg.partOffset + seg.length)
-        throw new Error("[Chunk] part stream ended early")
-      return buf.subarray(seg.partOffset, seg.partOffset + seg.length)
-    }
-
-    const fetchSegment = async (seg: Segment): Promise<Uint8Array> => {
       let lastErr: unknown
-      for (let attempt = 0; attempt < 4; attempt++) {
+      // 重試也吃 subrequest 配額：最多 2 次，撞配額上限直接放棄讓
+      // 播放器重連（新 invocation 有新配額）。
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          return await fetchSegmentOnce(seg)
+          const resp = await fetch(url, {
+            headers: {
+              ...headers,
+              Range: `bytes=${seg.partOffset}-${seg.partOffset + seg.length - 1}`,
+            },
+            signal: abort.signal,
+          })
+          if (!resp.ok || !resp.body) {
+            throw new Error(
+              `[Chunk] download part ${seg.part.name} failed: HTTP ${resp.status}`,
+            )
+          }
+          if (resp.status === 206) return resp.body.getReader()
+          // 上游忽略 Range 回整分片：串流中丟棄 seg.partOffset 之前、
+          // seg.length 之後的位元組。
+          const reader = resp.body.getReader()
+          let skip = seg.partOffset
+          let remaining = seg.length
+          return {
+            read: async () => {
+              while (remaining > 0) {
+                const { done, value } = await reader.read()
+                if (done) return { done: true, value: undefined }
+                let chunk = value
+                if (skip > 0) {
+                  if (chunk.length <= skip) {
+                    skip -= chunk.length
+                    continue
+                  }
+                  chunk = chunk.subarray(skip)
+                  skip = 0
+                }
+                if (chunk.length > remaining)
+                  chunk = chunk.subarray(0, remaining)
+                remaining -= chunk.length
+                return { done: false, value: chunk }
+              }
+              await reader.cancel().catch(() => {})
+              return { done: true, value: undefined }
+            },
+            cancel: () => reader.cancel(),
+            releaseLock: () => reader.releaseLock(),
+            closed: reader.closed,
+          } as ReadableStreamDefaultReader<Uint8Array>
         } catch (e) {
           lastErr = e
           if (abort.signal.aborted) throw e
-          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)))
+          if (String((e as Error)?.message || e).includes("subrequest"))
+            throw e
+          await new Promise((r) => setTimeout(r, 500))
         }
       }
       throw lastErr
@@ -465,33 +500,61 @@ export class ChunkDriver implements StorageDriver {
 
     let outputIdx = 0
     let startedIdx = 0
-    const inflight = new Map<number, Promise<Uint8Array>>()
+    const inflight = new Map<
+      number,
+      Promise<ReadableStreamDefaultReader<Uint8Array>>
+    >()
     const fillWindow = () => {
       while (
         startedIdx < segments.length &&
         startedIdx < outputIdx + WINDOW
       ) {
         const idx = startedIdx++
-        const promise = fetchSegment(segments[idx])
-        // 避免未被 await 的預取 rejection 變成 unhandled；錯誤在輸出該段時拋
+        const promise = openSegment(segments[idx])
         promise.catch(() => {})
         inflight.set(idx, promise)
       }
     }
+    let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    let currentRemaining = 0
 
     return new ReadableStream<Uint8Array>({
       pull: async (controller) => {
         try {
-          if (outputIdx >= segments.length) {
-            controller.close()
-            return
+          while (true) {
+            if (!currentReader) {
+              if (outputIdx >= segments.length) {
+                controller.close()
+                return
+              }
+              fillWindow()
+              currentReader = await inflight.get(outputIdx)!
+              inflight.delete(outputIdx)
+              currentRemaining = segments[outputIdx].length
+              outputIdx++
+              fillWindow()
+            }
+            const { done, value } = await currentReader.read()
+            if (done) {
+              if (currentRemaining > 0)
+                throw new Error("[Chunk] part stream ended early")
+              currentReader = null
+              continue
+            }
+            if (value && value.length > 0) {
+              const chunk =
+                value.length > currentRemaining
+                  ? value.subarray(0, currentRemaining)
+                  : value
+              currentRemaining -= chunk.length
+              controller.enqueue(chunk)
+              if (currentRemaining <= 0) {
+                await currentReader.cancel().catch(() => {})
+                currentReader = null
+              }
+              return
+            }
           }
-          fillWindow()
-          const buf = await inflight.get(outputIdx)!
-          inflight.delete(outputIdx)
-          outputIdx++
-          if (buf.length > 0) controller.enqueue(buf)
-          fillWindow()
         } catch (e) {
           abort.abort()
           controller.error(e)
@@ -500,6 +563,7 @@ export class ChunkDriver implements StorageDriver {
       cancel: async () => {
         abort.abort()
         inflight.clear()
+        if (currentReader) await currentReader.cancel().catch(() => {})
       },
     })
   }
