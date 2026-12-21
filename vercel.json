@@ -27,8 +27,9 @@
     }
   ],
   "functions": {
-    "api/[...route].ts": {
+    "api/[...route].js": {
       "maxDuration": 300
     }
-  }
+  },
+  "buildCommand": "node scripts/build-vercel.mjs"
 }
