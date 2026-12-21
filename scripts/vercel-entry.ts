@@ -13,7 +13,7 @@ export async function onRequest(context: any) {
 
 // 导出符合 Vercel 规范的 Serverless 句柄
 const handler = (req) => {
-  const env = { ...process.env, DB_DRIVER: process.env.DB_DRIVER || 'cfkv' }
+  const env = { ...process.env, DB_DRIVER: !process.env.DB_DRIVER || process.env.DB_DRIVER === 'auto' ? 'cfkv' : process.env.DB_DRIVER }
   return app.fetch(req, env)
 }
 
