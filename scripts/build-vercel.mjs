@@ -34,6 +34,10 @@ await esbuild.build({
   outfile: "api/[...route].js",
   minify: true,
   format: "esm",
+  // Bundled CJS deps call require() (e.g. crypto); ESM output needs a shim.
+  banner: {
+    js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+  },
   external: ["ssh2", "cpu-features", "iconv-lite", "mysql2"],
   loader: { ".html": "text", ".node": "empty" },
   plugins: [emptyNodeDriverPlugin],
