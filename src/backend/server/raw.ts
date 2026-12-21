@@ -640,10 +640,18 @@ rawRouter.get("/*", async (c) => {
             const size = fileItem.size || 0
             const rangeHeader = c.req.header("Range")
             if (rangeHeader && size > 0) {
-              const { start, end, chunksize } = parseRangeHeader(
-                rangeHeader,
-                size,
-              )
+              const parsed = parseRangeHeader(rangeHeader, size)
+              const start = parsed.start
+              // 優雅截斷：driver 宣告單次回應上限時（如 chunk 約
+              // 40 個 part，避免撞 Workers Free 50 subrequest 上限
+              // 被砍連線），只回傳上限內的範圍，Content-Range 寫
+              // 實際回傳範圍，播放器會發下一個 Range 續播。
+              const limit = Number((driver as any).maxStreamRangeBytes) || 0
+              const end =
+                limit > 0
+                  ? Math.min(parsed.end, start + limit - 1)
+                  : parsed.end
+              const chunksize = end - start + 1
               const stream = await (driver as any).createReadStream(
                 resolved.physical,
                 { start, end },

@@ -33,6 +33,9 @@ export class ChunkDriver implements StorageDriver {
   private chunkPrefix: string
   private customExt: string
   private partSize: number
+  // raw.ts 讀取：單次 Range 回應上限（約 40 個 part ≈ 200MB），
+  // 留 10 個 subrequest 給 listParts/get/重試，不撞 Workers Free 50 上限。
+  readonly maxStreamRangeBytes: number
   // 分片清單快取：底層 WebDAV 列 ~數百個分片很慢，播放器每個 Range
   // 請求都重列會逾時。driver 實例在 isolate 內快取，TTL 5 分鐘。
   private partsCache = new Map<string, { at: number; parts: ChunkPart[] }>()
@@ -43,6 +46,7 @@ export class ChunkDriver implements StorageDriver {
     this.chunkPrefix = this.addition.chunk_prefix || "[openlist_chunk]"
     this.customExt = this.addition.custom_ext || ""
     this.partSize = Number(this.addition.part_size) || 0
+    this.maxStreamRangeBytes = 40 * (this.partSize > 0 ? this.partSize : 5 * 1024 * 1024)
   }
 
   async init(): Promise<void> {
@@ -364,12 +368,15 @@ export class ChunkDriver implements StorageDriver {
     const chunkPrefix = this.chunkPrefix
 
     // Cloudflare Workers Free 每個 invocation 只有 50 個 subrequest，
-    // 每段 fetch 都算一個。256KB 小段 = 一條播放連線最多送 ~12MB 就撞
-    // 上限整條死（播放器顯示 0KB/s、偶爾爆一下就是這個）。改成整分片
-    // 一段（5MB），50 個 subrequest 可送 ~240MB，播放器重連續播即可；
-    // WINDOW 4 對齊 Worker 同時 6 條連線的上限，不浪費配額在預取上。
-    const SEGMENT_BYTES = 8 * 1024 * 1024
-    const WINDOW = 4
+    // 每段 fetch 都算一個。段大小對齊 part_size：一 part 一段、一段
+    // 一次 fetch，永不跨 part 多燒配額（下方 segments 本來就逐 part
+    // 切，這裡把段上限釘在 part 邊界）。WINDOW 6 對齊 Worker 同時
+    // 6 條對外連線的上限，平行度拉滿但不排隊浪費配額。
+    // 單次回應長度由 raw.ts 依 maxStreamRangeBytes 優雅截斷
+    // （約 40 個 part），播放器發下一個 Range 續播（新 invocation、
+    // 配額重置），而不是撞 50 上限被砍連線。
+    const SEGMENT_BYTES = this.partSize > 0 ? this.partSize : 5 * 1024 * 1024
+    const WINDOW = 6
 
     const rangeStart = range?.start ?? 0
     const rangeEnd = range ? Math.min(range.end, totalSize - 1) : totalSize - 1
