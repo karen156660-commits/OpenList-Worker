@@ -31,5 +31,5 @@
       "maxDuration": 300
     }
   },
-  "buildCommand": "node scripts/build-vercel.mjs"
+  "buildCommand": "node scripts/fetch-frontend.mjs && node scripts/build-vercel.mjs"
 }
