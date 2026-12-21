@@ -19,6 +19,13 @@ export const PUT = handle(app)
 export const DELETE = handle(app)
 export const PATCH = handle(app)
 export const OPTIONS = handle(app)
+export const PROPFIND = handle(app)
+export const MKCOL = handle(app)
+export const MOVE = handle(app)
+export const COPY = handle(app)
+export const HEAD = handle(app)
+
+export const maxDuration = 300
 
 // 导出 Cloudflare Workers 原生 Fetch 句柄
 export default {

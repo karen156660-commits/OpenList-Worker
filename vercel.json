@@ -2,6 +2,10 @@
   "cleanUrls": true,
   "rewrites": [
     {
+      "source": "/dav/(.*)",
+      "destination": "/api/[...route]"
+    },
+    {
       "source": "/d/(.*)",
       "destination": "/api/[...route]"
     },
@@ -18,8 +22,13 @@
       "destination": "/api/[...route]"
     },
     {
-      "source": "/((?!api/|d/|sd/|p/).*)",
+      "source": "/((?!api/|dav/|d/|sd/|p/).*)",
       "destination": "/index.html"
     }
-  ]
+  ],
+  "functions": {
+    "api/[...route].ts": {
+      "maxDuration": 300
+    }
+  }
 }
